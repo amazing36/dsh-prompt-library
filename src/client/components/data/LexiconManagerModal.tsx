@@ -508,6 +508,22 @@ export function LexiconManagerModal(props: {
             {T("pl.previewUsage", { count: p.usageCount })}
           </span>
         </div>
+        {/* 摘要：单行省略，一眼看出用途 */}
+        {p.summary && p.summary.trim() && (
+          <div
+            style={{
+              fontSize: 11.5,
+              lineHeight: 1.5,
+              color: TONE.accent,
+              minWidth: 0,
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {p.summary.trim()}
+          </div>
+        )}
         {/* 正文两行预览：超出部分省略号截断 */}
         <div
           style={{

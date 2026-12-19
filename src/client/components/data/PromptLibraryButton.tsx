@@ -1336,6 +1336,21 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
                           </span>
                         ))}
                       </div>
+                      {/* 摘要：单行省略，一眼看出用途 */}
+                      {p.summary && p.summary.trim() && (
+                        <div
+                          style={{
+                            color: TONE.accent,
+                            fontSize: 11.5,
+                            lineHeight: 1.5,
+                            whiteSpace: "nowrap",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                          }}
+                        >
+                          {p.summary.trim()}
+                        </div>
+                      )}
                       {/* 正文预览：单行省略 */}
                       <div
                         style={{

@@ -59,6 +59,8 @@ interface EditableEntry {
   tags: string;
   /** 摘要（导入文件回读，入库时一并保存；不提供编辑入口）。 */
   summary?: string;
+  /** 词条类型（JSON 导入时保留；CSV / Markdown 等缺省按 template）。 */
+  kind?: "phrase" | "template";
   /** 来源格式徽标。 */
   source: "json" | "csv" | "md" | "txt";
   checked: boolean;
@@ -229,6 +231,7 @@ export function ImportEditModal(props: {
       body: e.body,
       tags: (e.tags ?? [])[0] ?? "",
       ...(e.summary?.trim() ? { summary: e.summary.trim() } : {}),
+      ...(e.kind ? { kind: e.kind } : {}),
       source: e.source ?? "txt",
       checked: true,
     }));
@@ -362,6 +365,7 @@ export function ImportEditModal(props: {
     }
     setSaving(true);
     const payload = checked.map((e) => ({
+      ...(e.kind ? { kind: e.kind } : {}),
       title: e.title.trim(),
       body: e.body,
       // 有摘要即视为已 AI 完善：入库时标记 aiRefined，使词库内的 AI 状态与导入页一致

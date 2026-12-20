@@ -58,8 +58,37 @@ interface ButtonProps {
     submit?: () => void;
     /** 宿主原生引用插入（把文本作为引用块插入输入框）；部分宿主版本提供。 */
     insertQuote?: (text: string) => boolean | void;
+    /** 宿主原生光标插入：把文本写到当前光标 / 选区，支持撤销。 */
+    insertText?: (text: string, insertion?: unknown) => boolean;
+    /** 捕获当前输入框的光标 / 选区状态，供 insertText 使用。 */
+    captureInsertion?: () => unknown;
   };
   t?: PLTranslate;
+}
+
+/** 词条是否为表达短句；旧数据没有 kind 时按模板处理。 */
+function isPhrase(p: Prompt): boolean {
+  return p.kind === "phrase";
+}
+
+/**
+ * 把一段短句插到聊天输入框的光标 / 选区处（移植自「稿边」的已验证做法）。
+ * 返回 false 表示当前宿主没提供原生插入能力或调用失败，由调用方决定降级方式。
+ */
+function insertPhraseAtCaret(
+  inputActions: ButtonProps["inputActions"],
+  text: string,
+): boolean {
+  if (!text) return false;
+  const { insertText, captureInsertion } = inputActions;
+  if (typeof insertText !== "function" || typeof captureInsertion !== "function") return false;
+  try {
+    let ok = insertText(text, captureInsertion());
+    if (!ok) ok = insertText(text, captureInsertion());
+    return !!ok;
+  } catch {
+    return false;
+  }
 }
 
 const MONO =
@@ -648,10 +677,20 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
   const [query, setQuery] = useState("");
   // 实时搜索：输入变化立即可用于过滤
   const clearSearch = useCallback(() => setQuery(""), []);
+  // 主视图默认展示表达短句；完整模板收在单独的「模板」页签里，互不抢位置
+  const [kindView, setKindView] = useState<"phrase" | "template">("phrase");
   // 标签过滤：选中后仅显示含该标签的提示词（与搜索词叠加）
   const [tagFilter, setTagFilter] = useState("");
-  const [editor, setEditor] = useState<{ mode: "none" | "create" | "edit"; id?: string; title: string; body: string; tags: string }>({
-    mode: "none", title: "", body: "", tags: ""
+  const [editor, setEditor] = useState<{
+    mode: "none" | "create" | "edit";
+    id?: string;
+    kind: "phrase" | "template";
+    title: string;
+    body: string;
+    summary: string;
+    tags: string;
+  }>({
+    mode: "none", kind: "phrase", title: "", body: "", summary: "", tags: ""
   });
   // 编辑表单正文输入框引用：供「插入变量 {{}}」定位光标
   const bodyRef = useRef<HTMLTextAreaElement>(null);
@@ -749,7 +788,7 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (editor.mode !== "none") {
-          setEditor({ mode: "none", title: "", body: "", tags: "" });
+          setEditor({ mode: "none", kind: kindView, title: "", body: "", summary: "", tags: "" });
         } else {
           setOpen(false);
         }
@@ -757,33 +796,54 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, editor.mode]);
+  }, [open, editor.mode, kindView]);
+
+  // 当前页签下的条目：短句和完整模板分开摆，各自搜索 / 筛选 / 翻页
+  const kindScoped = useMemo(() => {
+    return prompts.filter((p) => (kindView === "phrase" ? isPhrase(p) : !isPhrase(p)));
+  }, [prompts, kindView]);
+
+  const phraseCount = useMemo(() => prompts.filter(isPhrase).length, [prompts]);
+  const templateCount = prompts.length - phraseCount;
+
+  // 切换页签时清掉不属于该类的标签过滤
+  useEffect(() => {
+    setTagFilter("");
+  }, [kindView]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return prompts.filter((p) => {
+    return kindScoped.filter((p) => {
       // 标签过滤（与搜索词叠加）
       if (tagFilter && !(p.tags ?? []).includes(tagFilter)) return false;
       if (q) {
-        const hay = `${p.title} ${p.body} ${(p.tags ?? []).join(" ")}`.toLowerCase();
+        // 摘要就是「一句人话」，也要能被搜到
+        const hay = `${p.title} ${p.summary ?? ""} ${p.body} ${(p.tags ?? []).join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [prompts, query, tagFilter]);
+  }, [kindScoped, query, tagFilter]);
 
   // ── 翻页 ───────────────────────────────────────────────────────────────────
   const PAGE_SIZE = 10;
   const [page, setPage] = useState(1);
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  // 搜索词/标签或数据变化时回到第 1 页
+  // 搜索词/标签/页签或数据变化时回到第 1 页
   useEffect(() => {
     setPage(1);
-  }, [query, tagFilter, prompts]);
+  }, [query, tagFilter, kindView, prompts]);
   // 当前页数据切片
   const pageItems = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
-  // 已有标签候选（去重排序）：来自所有提示词 + 词库标签表，供标签输入下拉提示
+  // 标签筛选候选：只显示当前页签里实际存在的分类
+  const filterTags = useMemo(() => {
+    const s = new Set<string>();
+    for (const p of kindScoped) for (const t of p.tags ?? []) s.add(t);
+    return Array.from(s).sort();
+  }, [kindScoped]);
+
+  // 编辑时的标签候选（去重排序）：来自所有提示词 + 词库标签表，供标签输入下拉提示
   const allTags = useMemo(() => {
     const s = new Set<string>(tagNames);
     for (const p of prompts) for (const t of p.tags ?? []) s.add(t);
@@ -800,6 +860,14 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
       // 记录使用次数
       apiUse(prompt.id).catch(() => {});
       const body = prompt.body;
+      if (isPhrase(prompt)) {
+        // 表达短句：插到光标 / 选区处，面板保持打开，方便接着拼第二句
+        if (insertPhraseAtCaret(inputActions, body)) return;
+        // 宿主没提供原生插入能力时退回 setDraft 追加（不覆盖已有草稿）
+        inputActions.setDraft(draft && draft.trim() ? `${draft}\n${body}` : body);
+        return;
+      }
+      // 完整模板：沿用上游「追加到草稿末尾并关闭面板」
       inputActions.setDraft(draft && draft.trim() ? `${draft}\n\n${body}` : body);
       setOpen(false);
     },
@@ -848,7 +916,10 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
         if (idx >= 0) inputActions.setDraft(`${draft.slice(0, idx)}${filled}`);
         else inputActions.setDraft(filled);
       } else if (template.mode === "insert") {
-        inputActions.setDraft(draft && draft.trim() ? `${draft}\n\n${filled}` : filled);
+        // 表达短句即使带 {{变量}}，填完后也插到光标处；没有原生能力再退回追加
+        if (!(isPhrase(template.prompt) && insertPhraseAtCaret(inputActions, filled))) {
+          inputActions.setDraft(draft && draft.trim() ? `${draft}\n\n${filled}` : filled);
+        }
       } else {
         inputActions.setDraft(filled);
       }
@@ -881,13 +952,15 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
 
   const editing = editor.mode !== "none";
 
-  const NO_EDITOR = { mode: "none" as const, title: "", body: "", tags: "" };
+  const NO_EDITOR = { mode: "none" as const, kind: kindView, title: "", body: "", summary: "", tags: "" };
 
-  const startCreate = () => setEditor({ mode: "create", title: "", body: "", tags: "" });
+  // 在当前页签点「新建」：默认就是该类型（短句页新建短句，模板页新建模板）
+  const startCreate = () => setEditor({ mode: "create", kind: kindView, title: "", body: "", summary: "", tags: "" });
 
   const startEdit = (p: Prompt) => setEditor({
     mode: "edit", id: p.id,
-    title: p.title, body: p.body,
+    kind: p.kind ?? "template",
+    title: p.title, body: p.body, summary: p.summary ?? "",
     tags: (p.tags ?? []).join("#"),
   });
 
@@ -899,20 +972,27 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
       return;
     }
     const tags = editor.tags.split("#").map((t) => t.trim()).filter(Boolean);
+    const kind = editor.kind;
+    const summary = editor.summary.trim();
     const done = () => {
-      setEditor(NO_EDITOR);
+      setEditor({ ...NO_EDITOR, kind });
       // 通知两侧面板同步刷新（本面板通过事件统一重新加载）
       notifyDataChanged();
     };
     if (editor.mode === "create") {
-      apiCreate({ title, body, tags }).then((p) => {
+      apiCreate({ kind, title, body, summary, tags }).then((p) => {
         markRecent(p.id);
+        // 新建后切到它所在的页签，确保能看到刚保存的条目
+        setKindView(kind);
         done();
       }, (e: unknown) =>
         setError(e instanceof Error ? e.message : String(e)),
       );
     } else if (editor.mode === "edit" && editor.id) {
-      apiUpdate(editor.id, { title, body, tags }).then(done, (e: unknown) =>
+      apiUpdate(editor.id, { kind, title, body, summary, tags }).then(() => {
+        setKindView(kind);
+        done();
+      }, (e: unknown) =>
         setError(e instanceof Error ? e.message : String(e)),
       );
     }
@@ -1190,27 +1270,85 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
               </div>
             </header>
 
-            {/* 搜索框 + 标签下拉：同一行，输入即时生效（实时过滤） */}
+            {/* 短句 / 模板 分开：默认「短句」，完整模板收在另一页签，不再混在一起抢位置 */}
             {!editing && (
-              <div style={{ padding: "10px 14px 8px", flexShrink: 0 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <SearchBox
-                      value={query}
-                      onChange={setQuery}
-                      onSearch={() => setQuery(query)}
-                      onClear={clearSearch}
-                      placeholder={T("pl.search")}
+              <>
+                <div
+                  role="tablist"
+                  aria-label={T("pl.kindTabsAria")}
+                  style={{
+                    display: "flex",
+                    gap: 4,
+                    margin: "10px 14px 0",
+                    padding: 3,
+                    flexShrink: 0,
+                    borderRadius: 10,
+                    background: TONE.row,
+                    border: `1px solid ${TONE.border}`,
+                  }}
+                >
+                  {([
+                    { key: "phrase" as const, label: T("pl.kindPhrase"), count: phraseCount, tip: T("pl.kindPhraseTip") },
+                    { key: "template" as const, label: T("pl.kindTemplate"), count: templateCount, tip: T("pl.kindTemplateTip") },
+                  ]).map((opt) => {
+                    const active = kindView === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        data-tip={opt.tip}
+                        onClick={() => setKindView(opt.key)}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: 6,
+                          padding: "6px 10px",
+                          borderRadius: 8,
+                          border: `1px solid ${active ? TONE.borderStrong : "transparent"}`,
+                          background: active ? TONE.panel : "transparent",
+                          color: active ? TONE.accent : TONE.muted,
+                          fontFamily: MONO,
+                          fontSize: 12,
+                          fontWeight: active ? 600 : 500,
+                          cursor: "pointer",
+                          transition: "background-color .15s ease, color .15s ease, border-color .15s ease",
+                        }}
+                      >
+                        {opt.label}
+                        <span style={{ fontSize: 11, fontWeight: 400, color: active ? TONE.accent : TONE.quiet }}>
+                          {opt.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* 搜索框 + 标签下拉：同一行，输入即时生效（实时过滤） */}
+                <div style={{ padding: "8px 14px 8px", flexShrink: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <SearchBox
+                        value={query}
+                        onChange={setQuery}
+                        onSearch={() => setQuery(query)}
+                        onClear={clearSearch}
+                        placeholder={kindView === "phrase" ? T("pl.searchPhrase") : T("pl.search")}
+                      />
+                    </div>
+                    <TagFilterSelect
+                      tags={filterTags}
+                      active={tagFilter}
+                      onChange={setTagFilter}
+                      allLabel={T("pl.tagFilterAll")}
                     />
                   </div>
-                  <TagFilterSelect
-                    tags={allTags}
-                    active={tagFilter}
-                    onChange={setTagFilter}
-                    allLabel={T("pl.tagFilterAll")}
-                  />
                 </div>
-              </div>
+              </>
             )}
 
             {/* 主列表区 */}
@@ -1234,9 +1372,29 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
                       style={inputStyle}
                     />
                   </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: TONE.muted }}>
+                    {T("pl.kindField")}
+                    <select
+                      value={editor.kind}
+                      onChange={(e) => setEditor({ ...editor, kind: e.target.value === "phrase" ? "phrase" : "template" })}
+                      style={inputStyle}
+                    >
+                      <option value="phrase">{T("pl.kindPhraseDesc")}</option>
+                      <option value="template">{T("pl.kindTemplateDesc")}</option>
+                    </select>
+                  </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: TONE.muted }}>
+                    {T("pl.summaryField")}
+                    <input
+                      value={editor.summary}
+                      placeholder={editor.kind === "phrase" ? T("pl.summaryPlaceholderPhrase") : T("pl.summaryPlaceholderTemplate")}
+                      onChange={(e) => setEditor({ ...editor, summary: e.target.value })}
+                      style={inputStyle}
+                    />
+                  </label>
                   <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: TONE.muted }}>
                     <span style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                      {T("pl.bodyField")}
+                      {editor.kind === "phrase" ? T("pl.phraseBodyField") : T("pl.bodyField")}
                       <Button
                         type="button"
                         variant="ghost"
@@ -1273,8 +1431,12 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
               ) : (
                 <ul style={{ listStyle: "none", margin: 0, padding: "6px 8px 16px" }}>
                   {phase === "ready" && filtered.length === 0 && (
-                    <li style={{ padding: "18px 12px", color: TONE.muted, fontSize: 13, textAlign: "center" }}>
-                      {T("pl.empty")}
+                    <li style={{ padding: "18px 12px", color: TONE.muted, fontSize: 13, textAlign: "center", lineHeight: 1.7 }}>
+                      {query.trim() || tagFilter
+                        ? T("pl.empty")
+                        : kindView === "phrase"
+                          ? T("pl.emptyPhrase")
+                          : T("pl.emptyTemplate")}
                     </li>
                   )}
                   {pageItems.map((p) => (
@@ -1366,7 +1528,7 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
                       </div>
                         {/* 操作行：5 个图标按钮全部保留，悬停显示文字；删除红色醒目 */}
                         <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
-                          <Button type="button" variant="ghost" size="sm" className={`${plBtn("ghost", "sm")} pl-row-act`} onClick={() => insert(p)} data-tip={T("pl.insert")} aria-label={T("pl.insert")} icon={<RowActionIcon name="insert" />} />
+                          <Button type="button" variant="ghost" size="sm" className={`${plBtn("ghost", "sm")} pl-row-act`} onMouseDown={(e: ReactMouseEvent<HTMLButtonElement>) => { if (isPhrase(p)) e.preventDefault(); }} onClick={() => insert(p)} data-tip={isPhrase(p) ? T("pl.insertAtCaret") : T("pl.insert")} aria-label={isPhrase(p) ? T("pl.insertAtCaret") : T("pl.insert")} icon={<RowActionIcon name="insert" />} />
                           <Button type="button" variant="ghost" size="sm" className={`${plBtn("ghost", "sm")} pl-row-act`} onClick={() => overwrite(p)} data-tip={T("pl.overwrite")} aria-label={T("pl.overwrite")} icon={<RowActionIcon name="overwrite" />} />
                           <Button type="button" variant="ghost" size="sm" className={`${plBtn("ghost", "sm")} pl-row-act`} onClick={() => setViewing(p)} data-tip={T("pl.view")} aria-label={T("pl.view")} icon={<RowActionIcon name="view" />} />
                           <Button type="button" variant="ghost" size="sm" className={`${plBtn("ghost", "sm")} pl-row-act`} onClick={() => startEdit(p)} data-tip={T("pl.edit")} aria-label={T("pl.edit")} icon={<RowActionIcon name="edit" />} />
@@ -1606,7 +1768,10 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
                       </Button>
                       <Button type="button" variant="ghost" size="sm" className={plBtn("ghost", "sm")} onClick={() => {
                         if (!viewPolishText) return;
-                        inputActions.setDraft(draft && draft.trim() ? `${draft}\n\n${viewPolishText}` : viewPolishText);
+                        // 润色后的短句同样按光标插入；模板 / 降级路径沿用追加
+                        if (!(viewing && isPhrase(viewing) && insertPhraseAtCaret(inputActions, viewPolishText))) {
+                          inputActions.setDraft(draft && draft.trim() ? `${draft}\n\n${viewPolishText}` : viewPolishText);
+                        }
                         closeView();
                       }}>
                         {T("pl.insert")}

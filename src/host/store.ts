@@ -18,7 +18,7 @@ import { randomUUID } from "node:crypto";
 import { createDatabase } from "./node-sqlite.js";
 import type { DatabaseSync } from "node:sqlite";
 import { load, dump } from "js-yaml";
-import type { PluginSettings, Prompt, TrashItem } from "../types.js";
+import type { PluginSettings, Prompt, PromptKind, TrashItem } from "../types.js";
 import { clampTitle, DEFAULT_SETTINGS, TITLE_MAX_LEN } from "../types.js";
 import {
   dbPath,
@@ -30,6 +30,7 @@ import {
   systemSettingsPath,
 } from "./paths.js";
 import { stripBom } from "./text.js";
+import starterPack from "./starter-pack.json";
 
 // ── SQLite 连接与初始化 ────────────────────────────────────────────────────
 
@@ -49,6 +50,7 @@ function getDb(): DatabaseSync {
   next.exec(`
     CREATE TABLE IF NOT EXISTS prompts (
       id           TEXT PRIMARY KEY,
+      kind         TEXT NOT NULL DEFAULT 'template',
       title        TEXT NOT NULL,
       body         TEXT NOT NULL,
       tags         TEXT,
@@ -73,6 +75,12 @@ function getDb(): DatabaseSync {
   } catch {
     /* 列已存在，忽略 */
   }
+  // 兼容上游旧库：词条类型。旧提示词与模板一律默认 template；短句由导入包 / 起始包写入 phrase。
+  try {
+    next.exec("ALTER TABLE prompts ADD COLUMN kind TEXT NOT NULL DEFAULT 'template'");
+  } catch {
+    /* 列已存在，忽略 */
+  }
   // 使用历史表：每次点击插入时记录一行（promptId + usedAt），
   // 供每周统计精确统计「近 7 天使用次数 / 活跃提示词 / 最常使用」，避免只依赖累计 usageCount。
   next.exec(`
@@ -94,6 +102,7 @@ function getDb(): DatabaseSync {
   next.exec(`
     CREATE TABLE IF NOT EXISTS trash (
       id           TEXT PRIMARY KEY,
+      kind         TEXT NOT NULL DEFAULT 'template',
       title        TEXT NOT NULL,
       body         TEXT NOT NULL,
       tags         TEXT,
@@ -107,6 +116,12 @@ function getDb(): DatabaseSync {
       deletedAt    INTEGER NOT NULL
     );
   `);
+  // 兼容旧版回收站表：补词条类型列，保证删除 / 恢复不丢类型。
+  try {
+    next.exec("ALTER TABLE trash ADD COLUMN kind TEXT NOT NULL DEFAULT 'template'");
+  } catch {
+    /* 列已存在，忽略 */
+  }
   // 插件级元数据表（key-value），用于「首次欢迎」等一次性标记。
   next.exec(`
     CREATE TABLE IF NOT EXISTS meta (
@@ -211,6 +226,8 @@ function getDb(): DatabaseSync {
   syncTagsFromPrompts(next);
   // 首次使用（词库为空）时写入一条默认提示词与标签，作为上手引导。
   seedDefaultPromptIfEmpty(next);
+  // 本 fork 的起始表达词典：一次性写入短句词条，不覆盖用户已有数据。
+  seedStarterPackIfNeeded(next);
   db = next;
   // 一次性迁移历史 JSON 数据（失败静默，不影响使用）。
   migrateLegacyJsonIfNeeded().catch(() => {});
@@ -260,6 +277,57 @@ export function readUiLangSync(): "zh" | "en" {
     return typeof pref === "string" && pref.toLowerCase().startsWith("en") ? "en" : "zh";
   } catch {
     return "zh";
+  }
+}
+
+/** 把数据库 / 导入数据里的类型值规范化为 phrase 或 template（缺省、非法值回落 template）。 */
+function parsePromptKind(value: unknown): PromptKind {
+  return value === "phrase" ? "phrase" : "template";
+}
+
+/** 起始表达词典的版本；改版追加内容时递增，已播种过的库只补新条不覆盖旧条。 */
+const STARTER_PACK_MARKER = "pl:starter-pack-version";
+
+/**
+ * 一次性把 fork 自带的「表达词典」起始包写入空词库 / 上游旧库。
+ * - 仅由 getDb() 在 db 尚未赋值时调用，所以这里直接用传入连接，不能调会重入 getDb() 的公开函数；
+ * - 稳定 id + INSERT OR IGNORE：重复调用不会产生重复条目，也不会覆盖用户改过的词条；
+ * - meta 记录版本，用户删掉某条后不会在下次启动时被重新塞回来。
+ */
+function seedStarterPackIfNeeded(cur: DatabaseSync): void {
+  const wantVersion = String(starterPack.version);
+  const saved = cur.prepare("SELECT value FROM meta WHERE key = ?").get(STARTER_PACK_MARKER) as
+    | { value: string | null }
+    | undefined;
+  if (saved?.value === wantVersion) return;
+  const now = Date.now();
+  const insert = cur.prepare(`
+    INSERT OR IGNORE INTO prompts
+      (id, kind, title, body, tags, summary, aiRefined, updatedAt, usageCount, lastUsedAt, createdAt)
+    VALUES (?, 'phrase', ?, ?, ?, ?, 0, ?, 0, 0, ?)
+  `);
+  const mark = cur.prepare(
+    "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+  );
+  cur.exec("BEGIN");
+  try {
+    for (const p of starterPack.prompts) {
+      if (!p.id || !p.title || !p.body) continue;
+      insert.run(p.id, p.title, p.body, tagsToJson(p.tags), p.summary ?? null, now, now);
+    }
+    // 新标签直接写入标签表；此处不能用 ensureTags，避免 getDb 重入。
+    const insertTag = cur.prepare("INSERT OR IGNORE INTO tags (name, createdAt) VALUES (?, ?)");
+    for (const p of starterPack.prompts) {
+      for (const tag of p.tags ?? []) {
+        const name = tag.trim();
+        if (name) insertTag.run(name, now);
+      }
+    }
+    mark.run(STARTER_PACK_MARKER, wantVersion);
+    cur.exec("COMMIT");
+  } catch (e) {
+    cur.exec("ROLLBACK");
+    throw e;
   }
 }
 
@@ -376,6 +444,7 @@ export function welcomePromptOnce(scope: unknown): string {
 
 interface PromptRow {
   id: string;
+  kind?: string | null;
   title: string;
   body: string;
   tags: string | null;
@@ -392,6 +461,7 @@ interface PromptRow {
 function rowToPrompt(r: PromptRow): Prompt {
   return {
     id: r.id,
+    kind: parsePromptKind(r.kind),
     title: r.title,
     body: r.body,
     tags: r.tags ? (JSON.parse(r.tags) as string[]) : undefined,
@@ -465,6 +535,7 @@ function syncTagsFromPrompts(cur: DatabaseSync): void {
 
 interface TrashRow {
   id: string;
+  kind?: string | null;
   title: string;
   body: string;
   tags: string | null;
@@ -481,6 +552,7 @@ interface TrashRow {
 function rowToTrash(r: TrashRow): TrashItem {
   return {
     id: r.id,
+    kind: parsePromptKind(r.kind),
     title: r.title,
     body: r.body,
     tags: r.tags ? (JSON.parse(r.tags) as string[]) : undefined,
@@ -706,6 +778,7 @@ export function isPromptTrashed(id: string): boolean {
 }
 
 export function createPrompt(input: {
+  kind?: PromptKind;
   title: string;
   body: string;
   tags?: string[];
@@ -717,6 +790,7 @@ export function createPrompt(input: {
     const tags = ensureTags(Array.isArray(input.tags) ? input.tags : []).slice(0, 1);
     const prompt: Prompt = {
       id: randomUUID(),
+      kind: parsePromptKind(input.kind),
       title: clampTitle(input.title.trim()),
       body: input.body,
       tags,
@@ -730,11 +804,12 @@ export function createPrompt(input: {
     cur
       .prepare(
         `INSERT INTO prompts
-           (id, title, body, tags, summary, aiRefined, updatedAt, usageCount, lastUsedAt, createdAt)
-         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+           (id, kind, title, body, tags, summary, aiRefined, updatedAt, usageCount, lastUsedAt, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
       )
       .run(
         prompt.id,
+        prompt.kind ?? "template",
         prompt.title,
         prompt.body,
         tagsToJson(prompt.tags),
@@ -757,6 +832,7 @@ export function createPrompt(input: {
 export function updatePrompt(
   id: string,
   patch: {
+    kind?: PromptKind;
     title?: string;
     body?: string;
     tags?: string[];
@@ -785,6 +861,7 @@ export function updatePrompt(
           : (current.aiRefinedAt ?? 0);
     const next: Prompt = {
       ...current,
+      kind: patch.kind !== undefined ? parsePromptKind(patch.kind) : (current.kind ?? "template"),
       title: patch.title !== undefined ? clampTitle(patch.title.trim()) : current.title,
       body: patch.body !== undefined ? patch.body : current.body,
       tags: nextTags !== undefined ? nextTags : current.tags,
@@ -799,11 +876,12 @@ export function updatePrompt(
     cur
       .prepare(
         `UPDATE prompts SET
-           title = ?, body = ?, tags = ?, summary = ?, sourceBody = ?,
+           kind = ?, title = ?, body = ?, tags = ?, summary = ?, sourceBody = ?,
            aiRefined = ?, aiRefinedAt = ?, updatedAt = ?, usageCount = ?, lastUsedAt = ?
          WHERE id = ?`,
       )
       .run(
+        next.kind ?? "template",
         next.title,
         next.body,
         tagsToJson(next.tags),
@@ -893,11 +971,12 @@ export function deletePrompt(id: string): Promise<boolean> {
       cur
         .prepare(
           `INSERT INTO trash
-             (id, title, body, tags, summary, sourceBody, aiRefined, updatedAt, usageCount, lastUsedAt, createdAt, deletedAt)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (id, kind, title, body, tags, summary, sourceBody, aiRefined, updatedAt, usageCount, lastUsedAt, createdAt, deletedAt)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           existing.id,
+          existing.kind ?? "template",
           existing.title,
           existing.body,
           existing.tags,
@@ -955,8 +1034,8 @@ export function restorePrompts(ids: string[]): Promise<number> {
     const select = cur.prepare("SELECT * FROM trash WHERE id = ?");
     const insert = cur.prepare(
       `INSERT OR REPLACE INTO prompts
-         (id, title, body, tags, summary, sourceBody, aiRefined, updatedAt, usageCount, lastUsedAt, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, kind, title, body, tags, summary, sourceBody, aiRefined, updatedAt, usageCount, lastUsedAt, createdAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const remove = cur.prepare("DELETE FROM trash WHERE id = ?");
     let restored = 0;
@@ -970,6 +1049,7 @@ export function restorePrompts(ids: string[]): Promise<number> {
         ensureTags(tags);
         insert.run(
           row.id,
+          parsePromptKind(row.kind),
           row.title,
           row.body,
           row.tags,
@@ -1082,10 +1162,10 @@ export function importPrompts(
     const cur = getDb();
     const upsert = cur.prepare(`
       INSERT INTO prompts
-        (id, title, body, tags, summary, sourceBody, aiRefined, updatedAt, usageCount, lastUsedAt, createdAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, kind, title, body, tags, summary, sourceBody, aiRefined, updatedAt, usageCount, lastUsedAt, createdAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
-        title = excluded.title, body = excluded.body, tags = excluded.tags,
+        kind = excluded.kind, title = excluded.title, body = excluded.body, tags = excluded.tags,
         summary = excluded.summary, sourceBody = excluded.sourceBody,
         aiRefined = excluded.aiRefined, updatedAt = excluded.updatedAt,
         usageCount = excluded.usageCount, lastUsedAt = excluded.lastUsedAt,
@@ -1130,6 +1210,7 @@ export function importPrompts(
         if (Array.isArray(tags)) ensureTags(tags);
         const summary = typeof p.summary === "string" ? p.summary : undefined;
         const sourceBody = typeof p.sourceBody === "string" ? p.sourceBody : undefined;
+        const kind = parsePromptKind(p.kind);
         const aiRefined = p.aiRefined ? 1 : 0;
         const updatedAt = typeof p.updatedAt === "number" ? p.updatedAt : now;
         const createdAt = typeof p.createdAt === "number" ? p.createdAt : updatedAt;
@@ -1140,6 +1221,7 @@ export function importPrompts(
         const existing = cur.prepare("SELECT id FROM prompts WHERE id = ?").get(id);
         upsert.run(
           id,
+          kind,
           title,
           body,
           tagsToJson(tags),

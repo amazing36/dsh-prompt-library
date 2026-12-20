@@ -20,6 +20,8 @@ export interface TransferPrompt {
   title: string;
   body: string;
   tags?: string[];
+  /** 词条类型：phrase 表达短句 / template 完整模板；缺省按 template。 */
+  kind?: "phrase" | "template";
   /** 摘要（AI 摘要），导出时一并写入、导入时回读，保证往返不丢字段。 */
   summary?: string;
   /** 来源格式（导入解析时标注，用于弹窗内来源徽标）。 */
@@ -61,6 +63,7 @@ function parseJson(text: string): TransferPrompt[] {
       title: typeof it.title === "string" ? it.title.trim() : "",
       body: it.body,
       source: "json",
+      ...(it.kind === "phrase" || it.kind === "template" ? { kind: it.kind } : {}),
       ...(typeof it.summary === "string" && it.summary.trim()
         ? { summary: it.summary.trim() }
         : {}),
@@ -358,6 +361,7 @@ export function serializeExport(
               title: p.title,
               body: p.body,
               tags: p.tags,
+              ...(p.kind ? { kind: p.kind } : {}),
               ...(p.summary ? { summary: p.summary } : {}),
             })),
           },

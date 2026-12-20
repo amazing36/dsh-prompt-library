@@ -2,10 +2,20 @@
  * 词库共享类型（host ↔ client）。
  */
 
+/**
+ * 词条类型。
+ * - phrase：表达短句，点一下插到聊天输入框的光标或选区处，拿来拼进自己的话；
+ * - template：完整提示词模板，沿用上游的追加 / 覆盖 / 插入并发送。
+ * 缺省视为 template，兼容上游历史数据。
+ */
+export type PromptKind = "phrase" | "template";
+
 /** 一条可复用的提示词片段，持久化到 SQLite（~/.dsh/prompt-library/db/prompts.db）。 */
 export interface Prompt {
-  /** 稳定标识（UUID）。 */
+  /** 稳定标识（UUID 或导入包的稳定 id）。 */
   id: string;
+  /** 词条类型；旧数据缺省视为 template。 */
+  kind?: PromptKind;
   /** 在列表中显示的简短标题。 */
   title: string;
   /** 点击后插入到输入框的提示词正文。 */
@@ -82,13 +92,17 @@ export function clampTitle(title: string): string {
 
 /** 创建请求的请求体。 */
 export interface PromptInput {
+  kind?: PromptKind;
   title: string;
   body: string;
   tags?: string[];
+  /** 一句人话 / 用途摘要；短句词条在卡片标题下显示。 */
+  summary?: string;
 }
 
 /** 更新请求的请求体（所有字段可选，但如果都不传则不生效）。 */
 export interface PromptPatch {
+  kind?: PromptKind;
   title?: string;
   body?: string;
   tags?: string[];

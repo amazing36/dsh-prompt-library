@@ -924,7 +924,8 @@ export function PromptLibraryButton(props: ButtonProps): ReactNode {
         inputActions.setDraft(filled);
       }
       setTemplate(null);
-      setOpen(false);
+      // 表达短句填完变量后保持面板打开，和普通短语一致；模板仍按上游关闭
+      if (!(isPhrase(template.prompt) && template.mode === "insert" && !template.fromOverlay)) setOpen(false);
     },
     [template, draft, inputActions],
   );

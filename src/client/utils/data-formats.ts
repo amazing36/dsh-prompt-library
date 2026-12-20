@@ -17,6 +17,8 @@ export type TransferFormat = "json" | "csv" | "md" | "txt";
 
 /** 导入导出使用的提示词数据（简化结构）。 */
 export interface TransferPrompt {
+  /** 原词条 id（仅 JSON 备份携带）；回导时用来更新同一条而不是新建重复项。 */
+  id?: string;
   title: string;
   body: string;
   tags?: string[];
@@ -60,6 +62,7 @@ function parseJson(text: string): TransferPrompt[] {
     const it = item as Record<string, unknown>;
     if (typeof it.body !== "string" || !it.body.trim()) continue;
     out.push({
+      ...(typeof it.id === "string" && it.id.trim() ? { id: it.id } : {}),
       title: typeof it.title === "string" ? it.title.trim() : "",
       body: it.body,
       source: "json",
@@ -150,6 +153,7 @@ function parseCsv(text: string): TransferPrompt[] {
   );
   const gi = header.findIndex((h) => h === "tags" || h === "标签" || h === "tag");
   const si = header.findIndex((h) => h === "summary" || h === "摘要");
+  const ki = header.findIndex((h) => h === "kind" || h === "类型");
   if (ti === -1 && bi === -1 && header.length >= 2) {
     ti = 0;
     bi = 1;
@@ -167,10 +171,12 @@ function parseCsv(text: string): TransferPrompt[] {
       .map((s) => s.trim())
       .filter(Boolean);
     const summary = si >= 0 && si < cells.length ? cells[si]!.trim() : "";
+    const kindRaw = ki >= 0 && ki < cells.length ? cells[ki]!.trim().toLowerCase() : "";
     out.push({
       title,
       body,
       tags: tags.length ? tags : undefined,
+      ...(kindRaw === "phrase" || kindRaw === "template" ? { kind: kindRaw } : {}),
       ...(summary ? { summary } : {}),
       source: "csv",
     });
@@ -358,6 +364,7 @@ export function serializeExport(
             version: 1,
             exportedAt: Date.now(),
             prompts: prompts.map((p) => ({
+              ...(p.id ? { id: p.id } : {}),
               title: p.title,
               body: p.body,
               tags: p.tags,
@@ -370,10 +377,10 @@ export function serializeExport(
         ),
       };
     case "csv": {
-      const lines = ["title,body,tags,summary"];
+      const lines = ["title,body,tags,summary,kind"];
       for (const p of prompts) {
         lines.push(
-          `${csvEscape(p.title)},${csvEscape(p.body)},${csvEscape((p.tags ?? []).join("|"))},${csvEscape(p.summary ?? "")}`,
+          `${csvEscape(p.title)},${csvEscape(p.body)},${csvEscape((p.tags ?? []).join("|"))},${csvEscape(p.summary ?? "")},${csvEscape(p.kind ?? "template")}`,
         );
       }
       // 前置 UTF-8 BOM（\uFEFF），避免 Excel 打开中文 CSV 时乱码

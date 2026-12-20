@@ -97,7 +97,7 @@ function json<T>(res: ServerResponse, status: number, body: ApiResponse<T>): voi
 /** 后端导出序列化：与前端 serializeExport 保持一致的输出，供导出写盘使用。 */
 function buildExportFile(
   format: string,
-  prompts: Array<{ title: string; body: string; tags?: string[]; summary?: string }>,
+  prompts: Array<{ id?: string; title: string; body: string; tags?: string[]; summary?: string; kind?: "phrase" | "template" }>,
 ): { fileName: string; content: string } | null {
   const d = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -113,9 +113,11 @@ function buildExportFile(
           version: 1,
           exportedAt: Date.now(),
           prompts: prompts.map((p) => ({
+            ...(p.id ? { id: p.id } : {}),
             title: p.title,
             body: p.body,
             tags: p.tags,
+            ...(p.kind ? { kind: p.kind } : {}),
             ...(p.summary ? { summary: p.summary } : {}),
           })),
         },
@@ -125,11 +127,11 @@ function buildExportFile(
     };
   }
   if (format === "csv") {
-    // CSV：新增 summary 列（有摘要的条目填值，无摘要留空）
-    const lines = ["title,body,tags,summary"];
+    // CSV：summary 与 kind 列（kind 让短句 / 模板往返不丢；旧导入器忽略多余列）
+    const lines = ["title,body,tags,summary,kind"];
     for (const p of prompts) {
       lines.push(
-        `${csvEscape(p.title)},${csvEscape(p.body)},${csvEscape((p.tags ?? []).join("|"))},${csvEscape(p.summary ?? "")}`,
+        `${csvEscape(p.title)},${csvEscape(p.body)},${csvEscape((p.tags ?? []).join("|"))},${csvEscape(p.summary ?? "")},${csvEscape(p.kind ?? "template")}`,
       );
     }
     // 前置 UTF-8 BOM（\uFEFF），避免 Excel 打开中文 CSV 时乱码
@@ -486,7 +488,7 @@ export function makePromptRoutes(): WebRoute[] {
         const data = await exportPrompts(ids && ids.length > 0 ? ids : undefined);
         const file = buildExportFile(
           format,
-          data.prompts.map((p) => ({ title: p.title, body: p.body, tags: p.tags, summary: p.summary })),
+          data.prompts.map((p) => ({ id: p.id, kind: p.kind, title: p.title, body: p.body, tags: p.tags, summary: p.summary })),
         );
         if (!file) return json(res, 400, { ok: false, error: "bad request" });
         // 目标目录：前端传入的用户选择目录优先，否则回落系统下载目录

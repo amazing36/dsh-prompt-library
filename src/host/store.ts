@@ -291,8 +291,9 @@ const STARTER_PACK_MARKER = "pl:starter-pack-version";
 /**
  * 一次性把 fork 自带的「表达词典」起始包写入空词库 / 上游旧库。
  * - 仅由 getDb() 在 db 尚未赋值时调用，所以这里直接用传入连接，不能调会重入 getDb() 的公开函数；
- * - 稳定 id + INSERT OR IGNORE：重复调用不会产生重复条目，也不会覆盖用户改过的词条；
- * - meta 记录版本，用户删掉某条后不会在下次启动时被重新塞回来。
+ * - 稳定 id：重复调用不会产生重复条目；起始包升版时只刷新用户没碰过的原始条目
+ *   （updatedAt = createdAt、未 AI 完善、未使用），用户改过或用过的保留原样；
+ * - meta 记录版本，同一版本不会重复执行；用户删掉的条目只有未来升版才可能补回新版本。
  */
 function seedStarterPackIfNeeded(cur: DatabaseSync): void {
   const wantVersion = String(starterPack.version);
@@ -302,9 +303,15 @@ function seedStarterPackIfNeeded(cur: DatabaseSync): void {
   if (saved?.value === wantVersion) return;
   const now = Date.now();
   const insert = cur.prepare(`
-    INSERT OR IGNORE INTO prompts
+    INSERT INTO prompts
       (id, kind, title, body, tags, summary, aiRefined, updatedAt, usageCount, lastUsedAt, createdAt)
     VALUES (?, 'phrase', ?, ?, ?, ?, 0, ?, 0, 0, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      kind = 'phrase', title = excluded.title, body = excluded.body,
+      tags = excluded.tags, summary = excluded.summary
+    WHERE prompts.updatedAt = prompts.createdAt
+      AND prompts.aiRefined = 0
+      AND prompts.usageCount = 0
   `);
   const mark = cur.prepare(
     "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -324,6 +331,13 @@ function seedStarterPackIfNeeded(cur: DatabaseSync): void {
       }
     }
     mark.run(STARTER_PACK_MARKER, wantVersion);
+    // 播种不能变成下一次新建时的「永久淘汰触发器」：记录至少应容纳的条数，
+    // readSettingsRaw 读取设置时会自动把 maxPromptCount 抬到这个下限。
+    const seededTotal = (cur.prepare("SELECT COUNT(*) AS n FROM prompts").get() as { n: number }).n;
+    cur.prepare(
+      `INSERT INTO meta (key, value) VALUES ('pl:starter-pack-min-limit', ?)
+       ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)`,
+    ).run(String(seededTotal));
     cur.exec("COMMIT");
   } catch (e) {
     cur.exec("ROLLBACK");
@@ -1509,9 +1523,18 @@ async function migrateLegacySettingsIfNeeded(): Promise<void> {
  */
 async function readSettingsRaw(): Promise<PluginSettings> {
   await migrateLegacySettingsIfNeeded().catch(() => undefined);
+  // 起始包播种时记录的容量下限：不允许用户的旧上限把刚播种的短句 / 既有模板删掉。
+  const minLimit = Number(getMetaValue("pl:starter-pack-min-limit")) || 0;
+  const raiseLimit = (s: PluginSettings): PluginSettings => {
+    if (minLimit > s.maxPromptCount) {
+      writeSettingsRaw({ ...s, maxPromptCount: minLimit }).catch(() => undefined);
+      return { ...s, maxPromptCount: minLimit };
+    }
+    return s;
+  };
   const ns = await readSystemSettingsNamespace().catch(() => undefined);
   if (ns !== undefined) {
-    const settings: PluginSettings = stripPersistExcluded({ ...DEFAULT_SETTINGS, ...ns });
+    const settings: PluginSettings = raiseLimit(stripPersistExcluded({ ...DEFAULT_SETTINGS, ...ns }));
     return settings;
   }
   // 命名空间缺失：用默认值初始化并写入插件配置文件
@@ -1521,7 +1544,7 @@ async function readSettingsRaw(): Promise<PluginSettings> {
   } catch {
     /* 写入失败也照常返回设置值，不影响本次读取 */
   }
-  return settings;
+  return raiseLimit(settings);
 }
 
 export function getSettings(): Promise<PluginSettings> {

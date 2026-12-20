@@ -53,6 +53,8 @@ function autoGrowTextarea(el: HTMLTextAreaElement | null): void {
 /** 弹窗内单条可编辑条目。 */
 interface EditableEntry {
   key: string;
+  /** 原词条 id（JSON 回导时保留，用来更新同一条而非新建重复项）。 */
+  id?: string;
   title: string;
   body: string;
   /** 逗号分隔的标签串（编辑用）。 */
@@ -227,6 +229,7 @@ export function ImportEditModal(props: {
     const seed: EditableEntry[] = (initialEntries ?? []).map((e) => ({
       // 序号保证每条 key 唯一，同名标题也可独立编辑
       key: `imp:${++seqRef.current}`,
+      ...(e.id ? { id: e.id } : {}),
       title: e.title,
       body: e.body,
       tags: (e.tags ?? [])[0] ?? "",
@@ -365,6 +368,7 @@ export function ImportEditModal(props: {
     }
     setSaving(true);
     const payload = checked.map((e) => ({
+      ...(e.id ? { id: e.id } : {}),
       ...(e.kind ? { kind: e.kind } : {}),
       title: e.title.trim(),
       body: e.body,
